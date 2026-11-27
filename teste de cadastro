@@ -1,0 +1,141 @@
+const { chromium } = require('playwright');
+
+const url = process.argv[2] || 'http://127.0.0.1:5500/cadastro.html';
+const botaoEnviar = 'button[type="submit"], input[type="submit"]';
+
+const valores = {
+  text: 'Texto de teste',
+  email: 'teste@mangaverse.com',
+  password: 'Senha@12345',
+  number: '10',
+  tel: '47999998888',
+  url: 'https://mangaverse.com',
+  date: '2024-05-20',
+};
+
+function escolherValor(dica, tipo) {
+  const d = dica.toLowerCase();
+  if (/titulo|title|nome/.test(d)) return 'Dragon Ball';
+  if (/autor|author/.test(d)) return 'Akira Toriyama';
+  if (/editora/.test(d)) return 'Shueisha';
+  if (/ano|year/.test(d)) return '1984';
+  if (/volume|pagina|preco/.test(d)) return '42';
+  if (/sinopse|descri|resumo/.test(d)) return 'Um jovem guerreiro busca as esferas do dragao.';
+  return valores[tipo] || 'Texto de teste';
+}
+
+let total = 0;
+let falhas = 0;
+
+function resultado(campo, ok, detalhe) {
+  total++;
+  if (!ok) falhas++;
+  console.log((ok ? 'OK    ' : 'FALHA ') + campo + ' - ' + detalhe);
+}
+
+async function pegarCampos(page) {
+  return page.evaluate(() => {
+    const lista = [];
+    document.querySelectorAll('input, select, textarea').forEach((el) => {
+      const tipo = (el.type || '').toLowerCase();
+      if (['hidden', 'submit', 'button', 'reset', 'image'].includes(tipo)) return;
+      if (el.disabled || el.offsetWidth === 0) return;
+      const i = lista.length;
+      el.setAttribute('data-idx', i);
+      const nome =
+        (el.labels && el.labels[0] && el.labels[0].innerText.trim()) ||
+        el.placeholder ||
+        el.name ||
+        el.id ||
+        'campo ' + i;
+      lista.push({
+        i,
+        tag: el.tagName.toLowerCase(),
+        tipo,
+        nome,
+        dica: el.name + ' ' + el.id + ' ' + nome,
+        obrigatorio: el.required,
+      });
+    });
+    return lista;
+  });
+}
+
+async function preencherCampo(page, campo) {
+  const el = page.locator('[data-idx="' + campo.i + '"]');
+  await el.scrollIntoViewIfNeeded();
+
+  if (campo.tag === 'select') {
+    const opcoes = await el.locator('option').evaluateAll((lista) =>
+      lista.filter((o) => o.value !== '').map((o) => o.value)
+    );
+    if (opcoes.length === 0) {
+      resultado(campo.nome, false, 'select sem opcoes');
+      return;
+    }
+    await el.selectOption(opcoes[0]);
+    resultado(campo.nome, true, 'opcao selecionada: ' + opcoes[0]);
+    return;
+  }
+
+  if (campo.tipo === 'checkbox' || campo.tipo === 'radio') {
+    await el.check();
+    resultado(campo.nome, await el.isChecked(), campo.tipo + ' marcado');
+    return;
+  }
+
+  if (campo.tipo === 'file') {
+    resultado(campo.nome, true, 'campo de arquivo ignorado');
+    return;
+  }
+
+  const valor = escolherValor(campo.dica, campo.tipo);
+  await el.fill(valor);
+  resultado(campo.nome, (await el.inputValue()) === valor, 'valor digitado: ' + valor);
+}
+
+(async () => {
+  const browser = await chromium.launch({ headless: false, slowMo: 400 });
+  const page = await browser.newPage();
+
+  page.on('dialog', async (dialog) => {
+    console.log('Alerta da pagina: ' + dialog.message());
+    await dialog.accept();
+  });
+
+  await page.goto(url);
+  const campos = await pegarCampos(page);
+  console.log('Campos encontrados: ' + campos.length + '\n');
+
+  console.log('Teste 1: enviar vazio');
+  if (campos.some((c) => c.obrigatorio)) {
+    await page.click(botaoEnviar);
+    const invalidos = await page.evaluate(() => document.querySelectorAll(':invalid').length);
+    resultado('Campos obrigatorios', invalidos > 0, invalidos + ' campo(s) invalido(s)');
+  } else {
+    console.log('Nenhum campo obrigatorio encontrado');
+  }
+
+  console.log('\nTeste 2: preencher campo por campo');
+  for (const campo of campos) {
+    try {
+      await preencherCampo(page, campo);
+    } catch (erro) {
+      resultado(campo.nome, false, erro.message.split('\n')[0]);
+    }
+  }
+
+  console.log('\nTeste 3: enviar preenchido');
+  const invalidos = await page.evaluate(() => document.querySelectorAll(':invalid').length);
+  resultado('Formulario valido', invalidos === 0, invalidos + ' campo(s) invalido(s)');
+  await page.screenshot({ path: 'antes-de-enviar.png', fullPage: true });
+  await page.click(botaoEnviar);
+  await page.waitForTimeout(1500);
+  await page.screenshot({ path: 'depois-de-enviar.png', fullPage: true });
+
+  console.log('\nTotal: ' + total + ' | Falhas: ' + falhas);
+
+  await page.waitForTimeout(3000);
+  await browser.close();
+  process.exit(falhas > 0 ? 1 : 0);
+})();
